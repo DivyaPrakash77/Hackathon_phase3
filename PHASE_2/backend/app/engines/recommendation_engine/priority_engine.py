@@ -64,9 +64,25 @@ class PriorityEngine:
         cp_factor = 1.0 if candidate.action_type in {RecommendationAction.ADVANCE_ITEM_TO_EARLIER_SPRINT, RecommendationAction.PARALLELIZE_ITEMS} else 0.0
         capacity_factor = 1.0 if candidate.action_type in {RecommendationAction.REASSIGN_ITEM, RecommendationAction.ADD_RESOURCE_SKILL} else 0.0
         risk_factor = min(1.0, impact.estimated_risk_reduction)
+
         hours_factor = min(1.0, impact.estimated_hours_recovered / max(1.0, self.upstream.forecast.remaining_effort_hours))
 
-        return (
+        overdue_days = candidate.simulation_params.get("overdue_days", 0) if candidate.simulation_params else 0
+        sprint_duration = 14
+        urgency_multiplier = 1.0 + min(0.5, overdue_days / sprint_duration)
+
+        cascade_count = len(candidate.affected_item_ids) if candidate.action_type in {
+            RecommendationAction.RESOLVE_BLOCKER,
+            RecommendationAction.ADVANCE_ITEM_TO_EARLIER_SPRINT,
+            RecommendationAction.REMOVE_DEPENDENCY_BOTTLENECK,
+        } else 0
+        cascade_multiplier = 1.0 + min(0.3, cascade_count * 0.05)
+
+        confidence_multiplier = {"HIGH": 1.1, "MEDIUM": 1.0, "LOW": 0.85}.get(
+            impact.confidence.value if hasattr(impact.confidence, "value") else str(impact.confidence), 1.0
+        )
+
+        base_score = (
             self.weights.w_risk * risk_factor
             + self.weights.w_schedule * schedule_factor
             + self.weights.w_blocker * blocker_factor
@@ -74,3 +90,5 @@ class PriorityEngine:
             + self.weights.w_capacity * capacity_factor
             + 0.1 * hours_factor
         )
+
+        return base_score * urgency_multiplier * cascade_multiplier * confidence_multiplier

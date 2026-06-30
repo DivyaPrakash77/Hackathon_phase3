@@ -270,6 +270,44 @@ def test_simulation_engine_add_capacity(simulation_engine):
     assert result.days_recovered >= 0
 
 
+def test_simulation_engine_reassign_work_uses_last_affected_resource_as_receiver(simulation_engine):
+    clone = simulation_engine.project_state.model_copy(deep=True)
+    clone.team.append(
+        Resource(
+            resource_id="R2",
+            name="Bob",
+            role="Engineer",
+            primary_skill="Python",
+            secondary_skill=None,
+            skill_level=SkillLevel.MID,
+            allocation_pct=0.5,
+            availability_pct=1.0,
+        )
+    )
+
+    recommendation = Recommendation(
+        recommendation_id="REC-REASSIGN",
+        title="Reassign API work",
+        description="Move item WI-01 from R1 to R2.",
+        action_type=RecommendationAction.REASSIGN_ITEM,
+        priority_score=0.75,
+        confidence=ConfidenceLevel.MEDIUM,
+        estimated_hours_recovered=0.0,
+        estimated_delay_reduction_days=0.0,
+        estimated_risk_reduction=0.0,
+        affected_item_ids=["WI-01"],
+        affected_resource_ids=["R1", "R2"],
+        affected_sprint_ids=["S1"],
+        affected_blocker_ids=[],
+        root_cause_signal_id="SIG-002",
+    )
+
+    simulation_engine.applicator.apply(clone, recommendation)
+
+    reassigned_item = next(wi for wi in clone.work_items if wi.item_id == "WI-01")
+    assert reassigned_item.assigned_resource == "R2"
+
+
 def test_simulation_engine_supports_scenario_api(simulation_engine):
     recommendation = Recommendation(
         recommendation_id="REC-NEW",

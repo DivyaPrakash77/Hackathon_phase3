@@ -427,6 +427,11 @@ class RecommendationSummary(BaseModel):
     impact_summary: str = Field(..., description="Summary of the recommendation's expected impact")
     category: Optional[str] = Field(None, description="Category of the blocker if applicable")
     recommended_actions: List[str] = Field(default_factory=list, description="Category-aware recommended actions")
+    action_summary: Optional[str] = Field(None, description="One-line human-readable action summary, e.g. 'Move WI-059 from Meena to Ravi'")
+    resource_load_impact: Optional[Dict[str, Dict[str, float]]] = Field(None, description="Before/after load ratio per affected resource, e.g. {'Meena': {'before': 1.21, 'after': 1.07}}")
+    dependency_consequence: Optional[str] = Field(None, description="Named downstream chain this recommendation protects")
+    urgency: Optional[str] = Field(None, description="TODAY, THIS_SPRINT, NEXT_SPRINT, or LATER")
+    blocker_overdue_days: Optional[int] = Field(None, description="Days the targeted blocker is past its target resolution date, if applicable")
 
 
 class RecommendationSimulationRequest(BaseModel):

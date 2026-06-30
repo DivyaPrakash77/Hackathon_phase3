@@ -22,8 +22,10 @@ from app.domain.models import (
     Sprint,
     SprintStatus,
     Resource,
+    SkillLevel,
     Blocker,
     BlockerSeverity,
+    BlockerStatus,
     BlockerCategory,
     Dependency,
     DependencyType,
@@ -49,7 +51,12 @@ from app.engines.recommendation_engine.models import (
     UpstreamEngineOutputs,
     SignalCategory,
     RecommendationAction,
+    SignalSeverity,
+    RecommendationCandidate,
 )
+from app.engines.recommendation_engine.impact_estimator import ImpactEstimator
+
+from types import SimpleNamespace
 
 
 class TestSignalDetectorConsumption:
@@ -60,6 +67,12 @@ class TestSignalDetectorConsumption:
         project_info = ProjectInfo(
             project_id="test-project",
             project_name="Test Project",
+            sponsor="Test Sponsor",
+            business_unit="Engineering",
+            project_manager="Test PM",
+            methodology="Agile Scrum",
+            customer="Test Customer",
+            status="Active",
             start_date=datetime.now() - timedelta(days=30),
             target_end_date=datetime.now() + timedelta(days=30),
             sprint_duration_days=14,
@@ -74,6 +87,8 @@ class TestSignalDetectorConsumption:
                 start_date=datetime.now() - timedelta(days=14),
                 end_date=datetime.now(),
                 planned_velocity_hrs=80.0,
+                working_days=10,
+                sprint_goal="Foundation",
             ),
             Sprint(
                 sprint_id="sp2",
@@ -83,6 +98,8 @@ class TestSignalDetectorConsumption:
                 start_date=datetime.now(),
                 end_date=datetime.now() + timedelta(days=14),
                 planned_velocity_hrs=80.0,
+                working_days=10,
+                sprint_goal="Development",
             ),
             Sprint(
                 sprint_id="sp3",
@@ -92,6 +109,8 @@ class TestSignalDetectorConsumption:
                 start_date=datetime.now() + timedelta(days=14),
                 end_date=datetime.now() + timedelta(days=28),
                 planned_velocity_hrs=80.0,
+                working_days=10,
+                sprint_goal="Backlog",
             ),
         ]
         
@@ -103,7 +122,9 @@ class TestSignalDetectorConsumption:
                 status=WorkItemStatus.IN_PROGRESS,
                 priority=Priority.HIGH,
                 estimated_effort_hrs=20.0,
+                current_estimate_hrs=20.0,
                 remaining_effort_hrs=10.0,
+                required_skill="Backend",
                 assigned_sprint="sp2",
                 assigned_resource="dev1",
             ),
@@ -114,7 +135,9 @@ class TestSignalDetectorConsumption:
                 status=WorkItemStatus.NOT_STARTED,
                 priority=Priority.HIGH,
                 estimated_effort_hrs=25.0,
+                current_estimate_hrs=25.0,
                 remaining_effort_hrs=25.0,
+                required_skill="Frontend",
                 assigned_sprint="sp3",
                 assigned_resource="dev2",
             ),
@@ -125,7 +148,9 @@ class TestSignalDetectorConsumption:
                 status=WorkItemStatus.BLOCKED,
                 priority=Priority.MEDIUM,
                 estimated_effort_hrs=15.0,
+                current_estimate_hrs=15.0,
                 remaining_effort_hrs=15.0,
+                required_skill="Backend",
                 assigned_sprint="sp2",
                 assigned_resource="dev1",
             ),
@@ -135,18 +160,22 @@ class TestSignalDetectorConsumption:
             Resource(
                 resource_id="dev1",
                 name="Developer 1",
+                role="Backend Engineer",
                 allocation_pct=1.0,
                 availability_pct=0.8,
                 daily_capacity_hrs=8.0,
                 primary_skill="Backend",
+                skill_level=SkillLevel.SENIOR,
             ),
             Resource(
                 resource_id="dev2",
                 name="Developer 2",
+                role="Frontend Engineer",
                 allocation_pct=0.8,
                 availability_pct=0.9,
                 daily_capacity_hrs=8.0,
                 primary_skill="Frontend",
+                skill_level=SkillLevel.MID,
             ),
         ]
         
@@ -157,6 +186,8 @@ class TestSignalDetectorConsumption:
                 description="Third-party API needed for integration",
                 severity=BlockerSeverity.HIGH,
                 category=BlockerCategory.EXTERNAL_TEAM_DEPENDENCY,
+                related_item_id="wi3",
+                status=BlockerStatus.OPEN,
                 raised_date=datetime.now() - timedelta(days=3),
                 target_resolution_date=datetime.now() + timedelta(days=2),
                 impacted_item_ids=["wi3"],
@@ -166,6 +197,7 @@ class TestSignalDetectorConsumption:
         dependencies = []
         
         return ProjectState(
+            project_id="test-project",
             project_info=project_info,
             sprints=sprints,
             work_items=work_items,
@@ -183,12 +215,12 @@ class TestSignalDetectorConsumption:
         metrics = MetricsEngine(project_state).calculate()
         
         # Create mock upstream outputs
-        dag = DependencyGraphEngine(project_state).build()
-        cp_result = CriticalPathEngine(project_state, metrics, dag).analyze()
-        spillover = SpilloverAnalysisEngine(project_state, metrics, cp_result).analyze()
+        dag = DependencyGraphEngine(project_state).build_dag()
+        cp_result = CriticalPathEngine(project_state, dag).analyze()
+        spillover = SpilloverAnalysisEngine(project_state, metrics.average_item_effort).analyze()
         forecast = ForecastEngine(project_state, metrics, cp_result, spillover).calculate()
-        monte_carlo = MonteCarloEngine(project_state, forecast, metrics).run()
-        impact_scores = ImpactScoringEngine(project_state, metrics, cp_result, dag).calculate()
+        monte_carlo = MonteCarloEngine(project_state, metrics, cp_result, spillover, simulation_count=200, seed=42).calculate()
+        impact_scores = ImpactScoringEngine(project_state, dag).score()
         risk_result = RiskEngine(
             project_state, metrics, cp_result, dag, spillover, forecast, monte_carlo, impact_scores
         ).analyze()
@@ -207,24 +239,506 @@ class TestSignalDetectorConsumption:
         # Create detector and detect
         detector = CapacityDetector(project_state, metrics, cp_result, impact_scores)
         signals = detector.detect()
-        
+
         # Verify signals reference developer metrics
         assert len(signals) >= 0, "Capacity signals should be generated"
-        
+
+        # Expect underutilized flags for the given fixture
+        seen_dev1_sp2_under = False
+        seen_dev2_sp3_under = False
         for signal in signals:
             assert signal.category == SignalCategory.CAPACITY
-            # Evidence should reference metrics_engine, not recalculated values
-            assert any(
-                ev.source_engine == "metrics_engine" for ev in signal.evidence
-            ), "Should consume from metrics_engine"
+            assert any(ev.source_engine == "metrics_engine" for ev in signal.evidence), "Should consume from metrics_engine"
+            ctx = signal.context or {}
+            if ctx.get("resource_id") == "dev1" and ctx.get("sprint_id") == "sp2":
+                assert ctx.get("flag") == "UNDERUTILIZED", f"dev1 sp2 should be UNDERUTILIZED, got {ctx.get('flag')}"
+                seen_dev1_sp2_under = True
+            if ctx.get("resource_id") == "dev2" and ctx.get("sprint_id") == "sp3":
+                assert ctx.get("flag") == "UNDERUTILIZED", f"dev2 sp3 should be UNDERUTILIZED, got {ctx.get('flag')}"
+                seen_dev2_sp3_under = True
+
+        assert seen_dev1_sp2_under and seen_dev2_sp3_under, "Expected UNDERUTILIZED signals for dev1/sp2 and dev2/sp3"
+
+    def test_capacity_detector_detects_overloaded_resource(self):
+        """Create a fixture where dev1 is overloaded in sp2 and assert overload signal."""
+        # Build a project state similar to the sample but with high remaining hours for dev1
+        project_state = self._create_sample_project_state()
+        # bump remaining hours on wi1 and wi3 to push dev1 over the 1.2 threshold
+        for wi in project_state.work_items:
+            if wi.item_id in {"wi1", "wi3"}:
+                wi.remaining_effort_hrs = 120.0
+
+        # Recompute metrics from real MetricsEngine
+        metrics = MetricsEngine(project_state).calculate()
+
+        # Verify metrics show overloaded for Developer 1 in sp2
+        dev1_load = metrics.resource_sprint_loads.get("Developer 1", {}).get("sp2")
+        assert dev1_load is not None and dev1_load > 1.2, f"fixture should produce overloaded load_ratio, got {dev1_load}"
+
+        # Upstream outputs
+        dag = DependencyGraphEngine(project_state).build_dag()
+        cp_result = CriticalPathEngine(project_state, dag).analyze()
+        impact_scores = ImpactScoringEngine(project_state, dag).score()
+
+        detector = CapacityDetector(project_state, metrics, cp_result, impact_scores)
+        signals = detector.detect()
+
+        # Find signal for dev1/sp2
+        found = None
+        for sig in signals:
+            ctx = sig.context or {}
+            if ctx.get("resource_id") == "dev1" and ctx.get("sprint_id") == "sp2":
+                found = sig
+                break
+
+        assert found is not None, "Expected a CAPACITY signal for dev1 in sp2"
+        assert found.context.get("flag") == "OVERLOADED", f"Expected OVERLOADED flag, got {found.context.get('flag')}"
+        assert found.severity in {SignalSeverity.CRITICAL, SignalSeverity.HIGH}, f"Severity should be CRITICAL or HIGH, got {found.severity}"
+        # context load_ratio is rounded to 4 decimals in detector; compare accordingly
+        expected = round(metrics.resource_sprint_loads["Developer 1"]["sp2"], 4)
+        assert found.context.get("load_ratio") == expected, "Context load_ratio should match metrics.resource_sprint_loads rounded to 4 decimals"
+
+    def test_estimate_reassign_item_delay_days_is_not_zero(self):
+        """Verify `_estimate_reassign_item` uses the affected item's hours to produce a non-zero delay estimate."""
+        project_state = self._create_sample_project_state()
+        metrics = MetricsEngine(project_state).calculate()
+        dag = DependencyGraphEngine(project_state).build_dag()
+        cp_result = CriticalPathEngine(project_state, dag).analyze()
+        spillover = SpilloverAnalysisEngine(project_state, metrics.average_item_effort).analyze()
+        forecast = ForecastEngine(project_state, metrics, cp_result, spillover).calculate()
+        forecast.expected_delay_days = 5.0
+        monte_carlo = MonteCarloEngine(project_state, metrics, cp_result, spillover, simulation_count=200, seed=42).calculate()
+        impact_scores = ImpactScoringEngine(project_state, dag).score()
+        risk_result = RiskEngine(
+            project_state, metrics, cp_result, dag, spillover, forecast, monte_carlo, impact_scores
+        ).analyze()
+
+        upstream = UpstreamEngineOutputs(
+            metrics=metrics,
+            dag=dag,
+            cp_result=cp_result,
+            spillover=spillover,
+            forecast=forecast,
+            monte_carlo=monte_carlo,
+            impact_scores=impact_scores,
+            risk_result=risk_result,
+        )
+
+        candidate = RecommendationCandidate(
+            recommendation_id="c-reassign-delay",
+            action_type=RecommendationAction.REASSIGN_ITEM,
+            title="Reassign item",
+            description="",
+            affected_item_ids=["wi1"],
+            affected_resource_ids=["dev1", "dev2"],
+            affected_sprint_ids=[],
+            affected_blocker_ids=[],
+            root_cause_signal_id="",
+        )
+
+        estimate = ImpactEstimator(project_state, upstream).estimate(candidate)
+
+        item_hours = next(w for w in project_state.work_items if w.item_id == "wi1").remaining_effort_hrs
+        expected_delay_days = max(0.0, min(item_hours / max(1.0, metrics.actual_avg_velocity / 8.0), forecast.expected_delay_days))
+
+        assert estimate.estimated_delay_reduction_days == expected_delay_days
+        assert estimate.estimated_delay_reduction_days > 0.0
+
+    def test_estimate_reassign_item_with_realistic_forecast_values(self):
+        """Verify `_estimate_reassign_item` uses realistic patched forecast values in the output summary."""
+        project_state = self._create_sample_project_state()
+        wi1 = next(w for w in project_state.work_items if w.item_id == "wi1")
+        wi1.remaining_effort_hrs = 16.0
+
+        metrics = MetricsEngine(project_state).calculate()
+        dag = DependencyGraphEngine(project_state).build_dag()
+        cp_result = CriticalPathEngine(project_state, dag).analyze()
+        spillover = SpilloverAnalysisEngine(project_state, metrics.average_item_effort).analyze()
+        forecast = ForecastEngine(project_state, metrics, cp_result, spillover).calculate()
+        monte_carlo = MonteCarloEngine(project_state, metrics, cp_result, spillover, simulation_count=200, seed=42).calculate()
+        impact_scores = ImpactScoringEngine(project_state, dag).score()
+        risk_result = RiskEngine(
+            project_state, metrics, cp_result, dag, spillover, forecast, monte_carlo, impact_scores
+        ).analyze()
+
+        forecast.expected_delay_days = 12.0
+        forecast.remaining_effort_hours = 80.0
+        upstream = UpstreamEngineOutputs(
+            metrics=metrics,
+            dag=dag,
+            cp_result=cp_result,
+            spillover=spillover,
+            forecast=forecast,
+            monte_carlo=monte_carlo,
+            impact_scores=impact_scores,
+            risk_result=risk_result,
+        )
+
+        candidate = RecommendationCandidate(
+            recommendation_id="c-reassign-patched",
+            action_type=RecommendationAction.REASSIGN_ITEM,
+            title="Reassign item",
+            description="",
+            affected_item_ids=["wi1"],
+            affected_resource_ids=["dev1", "dev2"],
+            affected_sprint_ids=[],
+            affected_blocker_ids=[],
+            root_cause_signal_id="",
+        )
+
+        estimate = ImpactEstimator(project_state, upstream).estimate(candidate)
+
+        expected_delay_days = min(16.0 / max(1.0, metrics.actual_avg_velocity / 8.0), forecast.expected_delay_days)
+
+        assert estimate.estimated_hours_recovered == 16.0
+        assert estimate.estimated_delay_reduction_days == expected_delay_days
+        assert estimate.estimated_risk_reduction == min(0.05 + (16.0 / 80.0) * 0.2, 0.25)
+        assert estimate.confidence == "HIGH"
+        assert "Moving 16.0h of work" in estimate.calculation_notes
+
+    def test_estimate_resolve_blocker_uses_specific_blocker_weighting(self):
+        """Verify `_estimate_resolve_blocker` uses severity-based weighting for the specific blocker, not a simple pro-rata split."""
+        project_state = self._create_sample_project_state()
+        project_state.blockers.append(
+            Blocker(
+                blocker_id="bl2",
+                title="Low severity blocker",
+                description="Secondary blocker",
+                severity=BlockerSeverity.LOW,
+                category=BlockerCategory.OTHER,
+                related_item_id="wi1",
+                status=BlockerStatus.OPEN,
+                raised_date=datetime.now() - timedelta(days=1),
+                target_resolution_date=datetime.now() + timedelta(days=5),
+                impacted_item_ids=["wi1"],
+            )
+        )
+
+        metrics = MetricsEngine(project_state).calculate()
+        dag = DependencyGraphEngine(project_state).build_dag()
+        cp_result = CriticalPathEngine(project_state, dag).analyze()
+        spillover = SpilloverAnalysisEngine(project_state, metrics.average_item_effort).analyze()
+        forecast = ForecastEngine(project_state, metrics, cp_result, spillover).calculate()
+        forecast.delay_breakdown = SimpleNamespace(remaining_days_blocker_loss=12.0)
+        forecast.remaining_effort_hours = 100.0
+        monte_carlo = MonteCarloEngine(project_state, metrics, cp_result, spillover, simulation_count=200, seed=42).calculate()
+        impact_scores = ImpactScoringEngine(project_state, dag).score()
+        risk_result = RiskEngine(
+            project_state, metrics, cp_result, dag, spillover, forecast, monte_carlo, impact_scores
+        ).analyze()
+
+        upstream = UpstreamEngineOutputs(
+            metrics=metrics,
+            dag=dag,
+            cp_result=cp_result,
+            spillover=spillover,
+            forecast=forecast,
+            monte_carlo=monte_carlo,
+            impact_scores=impact_scores,
+            risk_result=risk_result,
+        )
+
+        candidate = RecommendationCandidate(
+            recommendation_id="c-blocker-weighted",
+            action_type=RecommendationAction.RESOLVE_BLOCKER,
+            title="Resolve blocker",
+            description="",
+            affected_item_ids=["wi3"],
+            affected_resource_ids=[],
+            affected_sprint_ids=[],
+            affected_blocker_ids=["bl1"],
+            root_cause_signal_id="",
+        )
+
+        estimate = ImpactEstimator(project_state, upstream).estimate(candidate)
+        expected_delay_days = 12.0 * (0.20 / (0.20 + 0.05))
+
+        assert estimate.estimated_delay_reduction_days == expected_delay_days
+        assert estimate.estimated_delay_reduction_days > 6.0
+
+    def test_estimate_resolve_blocker_severity_weighting_differentiates_blockers(self):
+        """Verify `_estimate_resolve_blocker` gives a much larger delay estimate to a Critical blocker than to a Low one."""
+        project_state = self._create_sample_project_state()
+        project_state.blockers = [
+            Blocker(
+                blocker_id="blk-critical",
+                title="Critical blocker",
+                description="Critical blocker",
+                severity=BlockerSeverity.CRITICAL,
+                category=BlockerCategory.OTHER,
+                related_item_id="wi1",
+                status=BlockerStatus.OPEN,
+                raised_date=datetime.now() - timedelta(days=2),
+                target_resolution_date=datetime.now() + timedelta(days=1),
+                impacted_item_ids=["wi1"],
+            ),
+            Blocker(
+                blocker_id="blk-low",
+                title="Low blocker",
+                description="Low blocker",
+                severity=BlockerSeverity.LOW,
+                category=BlockerCategory.OTHER,
+                related_item_id="wi2",
+                status=BlockerStatus.OPEN,
+                raised_date=datetime.now() - timedelta(days=2),
+                target_resolution_date=datetime.now() + timedelta(days=4),
+                impacted_item_ids=["wi2"],
+            ),
+        ]
+
+        metrics = MetricsEngine(project_state).calculate()
+        dag = DependencyGraphEngine(project_state).build_dag()
+        cp_result = CriticalPathEngine(project_state, dag).analyze()
+        spillover = SpilloverAnalysisEngine(project_state, metrics.average_item_effort).analyze()
+        forecast = ForecastEngine(project_state, metrics, cp_result, spillover).calculate()
+        forecast.delay_breakdown = SimpleNamespace(remaining_days_blocker_loss=20.0)
+        forecast.remaining_effort_hours = 100.0
+        monte_carlo = MonteCarloEngine(project_state, metrics, cp_result, spillover, simulation_count=200, seed=42).calculate()
+        impact_scores = ImpactScoringEngine(project_state, dag).score()
+        risk_result = RiskEngine(
+            project_state, metrics, cp_result, dag, spillover, forecast, monte_carlo, impact_scores
+        ).analyze()
+
+        upstream = UpstreamEngineOutputs(
+            metrics=metrics,
+            dag=dag,
+            cp_result=cp_result,
+            spillover=spillover,
+            forecast=forecast,
+            monte_carlo=monte_carlo,
+            impact_scores=impact_scores,
+            risk_result=risk_result,
+        )
+
+        critical_candidate = RecommendationCandidate(
+            recommendation_id="c-blocker-critical",
+            action_type=RecommendationAction.RESOLVE_BLOCKER,
+            title="Resolve critical blocker",
+            description="",
+            affected_item_ids=["wi1"],
+            affected_resource_ids=[],
+            affected_sprint_ids=[],
+            affected_blocker_ids=["blk-critical"],
+            root_cause_signal_id="",
+        )
+        low_candidate = RecommendationCandidate(
+            recommendation_id="c-blocker-low",
+            action_type=RecommendationAction.RESOLVE_BLOCKER,
+            title="Resolve low blocker",
+            description="",
+            affected_item_ids=["wi2"],
+            affected_resource_ids=[],
+            affected_sprint_ids=[],
+            affected_blocker_ids=["blk-low"],
+            root_cause_signal_id="",
+        )
+
+        critical_estimate = ImpactEstimator(project_state, upstream).estimate(critical_candidate)
+        low_estimate = ImpactEstimator(project_state, upstream).estimate(low_candidate)
+
+        assert critical_estimate.estimated_delay_reduction_days > low_estimate.estimated_delay_reduction_days
+        assert critical_estimate.estimated_delay_reduction_days > 10.0
+        assert low_estimate.estimated_delay_reduction_days < 5.0
+
+    def test_estimate_resolve_blocker_overdue_multiplier_increases_delay_days(self):
+        """Verify `_estimate_resolve_blocker` boosts delay_days when the target date is overdue."""
+        project_state = self._create_sample_project_state()
+        target_date = datetime.now() - timedelta(days=10)
+        project_state.blockers = [
+            Blocker(
+                blocker_id="blk-overdue",
+                title="Overdue blocker",
+                description="Overdue blocker",
+                severity=BlockerSeverity.MEDIUM,
+                category=BlockerCategory.OTHER,
+                related_item_id="wi3",
+                status=BlockerStatus.OPEN,
+                raised_date=datetime.now() - timedelta(days=20),
+                target_resolution_date=target_date,
+                impacted_item_ids=["wi3"],
+            )
+        ]
+
+        metrics = MetricsEngine(project_state).calculate()
+        dag = DependencyGraphEngine(project_state).build_dag()
+        cp_result = CriticalPathEngine(project_state, dag).analyze()
+        spillover = SpilloverAnalysisEngine(project_state, metrics.average_item_effort).analyze()
+        forecast = ForecastEngine(project_state, metrics, cp_result, spillover).calculate()
+        forecast.delay_breakdown = SimpleNamespace(remaining_days_blocker_loss=10.0)
+        forecast.remaining_effort_hours = 100.0
+        monte_carlo = MonteCarloEngine(project_state, metrics, cp_result, spillover, simulation_count=200, seed=42).calculate()
+        impact_scores = ImpactScoringEngine(project_state, dag).score()
+        risk_result = RiskEngine(
+            project_state, metrics, cp_result, dag, spillover, forecast, monte_carlo, impact_scores
+        ).analyze()
+
+        upstream = UpstreamEngineOutputs(
+            metrics=metrics,
+            dag=dag,
+            cp_result=cp_result,
+            spillover=spillover,
+            forecast=forecast,
+            monte_carlo=monte_carlo,
+            impact_scores=impact_scores,
+            risk_result=risk_result,
+        )
+
+        candidate = RecommendationCandidate(
+            recommendation_id="c-blocker-overdue",
+            action_type=RecommendationAction.RESOLVE_BLOCKER,
+            title="Resolve overdue blocker",
+            description="",
+            affected_item_ids=["wi3"],
+            affected_resource_ids=[],
+            affected_sprint_ids=[],
+            affected_blocker_ids=["blk-overdue"],
+            root_cause_signal_id="",
+        )
+
+        estimate = ImpactEstimator(project_state, upstream).estimate(candidate)
+        expected_without_multiplier = 10.0 * 1.0
+        expected_with_multiplier = expected_without_multiplier * (1.0 + min(0.3, 10 * 0.05))
+
+        assert estimate.estimated_delay_reduction_days == expected_with_multiplier
+        assert estimate.estimated_delay_reduction_days > expected_without_multiplier
+
+    def test_estimate_advance_item_no_hardcap(self):
+        """Verify `_estimate_advance_item` no longer caps delay_reduction at fixed values."""
+        project_state = self._create_sample_project_state()
+        # ensure wi1 has some remaining hours
+        wi1 = next(w for w in project_state.work_items if w.item_id == "wi1")
+        wi1.remaining_effort_hrs = 10.0
+
+        # Build upstream pieces
+        metrics = MetricsEngine(project_state).calculate()
+        dag = DependencyGraphEngine(project_state).build_dag()
+        cp_result = CriticalPathEngine(project_state, dag).analyze()
+        spillover = SpilloverAnalysisEngine(project_state, metrics.average_item_effort).analyze()
+        forecast = ForecastEngine(project_state, metrics, cp_result, spillover).calculate()
+        monte_carlo = MonteCarloEngine(project_state, metrics, cp_result, spillover, simulation_count=200, seed=42).calculate()
+        impact_scores = ImpactScoringEngine(project_state, dag).score()
+        risk_result = RiskEngine(
+            project_state, metrics, cp_result, dag, spillover, forecast, monte_carlo, impact_scores
+        ).analyze()
+
+        # Tweak forecast to a large expected_delay and meaningful spillover
+        forecast.expected_delay_days = 20.0
+        forecast.remaining_effort_hours = 100.0
+        forecast.delay_breakdown = SimpleNamespace(remaining_days_spillover=10.0)
+
+        upstream = UpstreamEngineOutputs(
+            metrics=metrics,
+            dag=dag,
+            cp_result=cp_result,
+            spillover=spillover,
+            forecast=forecast,
+            monte_carlo=monte_carlo,
+            impact_scores=impact_scores,
+            risk_result=risk_result,
+        )
+
+        from app.engines.recommendation_engine.impact_estimator import ImpactEstimator
+        from app.engines.recommendation_engine.models import RecommendationCandidate
+
+        est = ImpactEstimator(project_state, upstream)
+
+        # Case A: item on CP -> cap = min(spillover*0.6, expected*0.5) = min(6,10)=6
+        cp_result.items_on_critical_path = ["wi1"]
+        candidate_cp = RecommendationCandidate(
+            recommendation_id="c-advance-cp",
+            action_type=RecommendationAction.ADVANCE_ITEM_TO_EARLIER_SPRINT,
+            title="advance",
+            description="",
+            affected_item_ids=["wi1"],
+            affected_resource_ids=[],
+            affected_sprint_ids=[],
+            affected_blocker_ids=[],
+            root_cause_signal_id="",
+        )
+        impact_cp = est.estimate(candidate_cp)
+        cap_cp = min(10.0 * 0.6, 20.0 * 0.5)
+        item_fraction = 10.0 / max(100.0, 1.0)
+        expected_cp = cap_cp * item_fraction
+        assert impact_cp.estimated_delay_reduction_days == expected_cp
+        assert impact_cp.estimated_delay_reduction_days != 3.0
+
+        # Case B: item not on CP -> previous cap was 2.0; new should be min(spillover*0.3, expected*0.25) = min(3,5)=3
+        cp_result.items_on_critical_path = []
+        candidate_non = RecommendationCandidate(
+            recommendation_id="c-advance-non",
+            action_type=RecommendationAction.ADVANCE_ITEM_TO_EARLIER_SPRINT,
+            title="advance",
+            description="",
+            affected_item_ids=["wi1"],
+            affected_resource_ids=[],
+            affected_sprint_ids=[],
+            affected_blocker_ids=[],
+            root_cause_signal_id="",
+        )
+        impact_non = est.estimate(candidate_non)
+        cap_non = min(10.0 * 0.3, 20.0 * 0.25)
+        expected_non = cap_non * item_fraction
+        assert impact_non.estimated_delay_reduction_days == expected_non
+        assert impact_non.estimated_delay_reduction_days != 2.0
+
+        # Case C: two candidates with different item hours (both on CP) should produce different delay reductions
+        # add a big item to project state
+        big_item = type(wi1)(**{
+            'item_id': 'wi_big',
+            'title': 'Big Feature',
+            'work_type': wi1.work_type,
+            'status': wi1.status,
+            'priority': wi1.priority,
+            'estimated_effort_hrs': 200.0,
+            'current_estimate_hrs': 200.0,
+            'remaining_effort_hrs': 80.0,
+            'required_skill': wi1.required_skill,
+            'assigned_sprint': wi1.assigned_sprint,
+            'assigned_resource': wi1.assigned_resource,
+        })
+        project_state.work_items.append(big_item)
+
+        # Put both items on critical path
+        cp_result.items_on_critical_path = ["wi1", "wi_big"]
+
+        candidate_small = RecommendationCandidate(
+            recommendation_id="c-small",
+            action_type=RecommendationAction.ADVANCE_ITEM_TO_EARLIER_SPRINT,
+            title="advance-small",
+            description="",
+            affected_item_ids=["wi1"],
+            affected_resource_ids=[],
+            affected_sprint_ids=[],
+            affected_blocker_ids=[],
+            root_cause_signal_id="",
+        )
+
+        candidate_big = RecommendationCandidate(
+            recommendation_id="c-big",
+            action_type=RecommendationAction.ADVANCE_ITEM_TO_EARLIER_SPRINT,
+            title="advance-big",
+            description="",
+            affected_item_ids=["wi_big"],
+            affected_resource_ids=[],
+            affected_sprint_ids=[],
+            affected_blocker_ids=[],
+            root_cause_signal_id="",
+        )
+
+        impact_small = est.estimate(candidate_small)
+        impact_big = est.estimate(candidate_big)
+
+        assert impact_big.estimated_delay_reduction_days > impact_small.estimated_delay_reduction_days, (
+            f"Expected bigger item to yield larger delay_reduction (got {impact_big.estimated_delay_reduction_days} <= {impact_small.estimated_delay_reduction_days})"
+        )
 
     def test_sprint_detector_consumes_from_sprint_metrics(self):
         """Test that SprintDetector uses sprint_metrics instead of recalculating."""
         project_state = self._create_sample_project_state()
         metrics = MetricsEngine(project_state).calculate()
-        dag = DependencyGraphEngine(project_state).build()
-        cp_result = CriticalPathEngine(project_state, metrics, dag).analyze()
-        spillover = SpilloverAnalysisEngine(project_state, metrics, cp_result).analyze()
+        dag = DependencyGraphEngine(project_state).build_dag()
+        cp_result = CriticalPathEngine(project_state, dag).analyze()
+        spillover = SpilloverAnalysisEngine(project_state, metrics.average_item_effort).analyze()
         forecast = ForecastEngine(project_state, metrics, cp_result, spillover).calculate()
         
         # Create detector
@@ -245,12 +759,12 @@ class TestSignalDetectorConsumption:
         """Test that ScheduleDetector uses ForecastResult instead of recalculating."""
         project_state = self._create_sample_project_state()
         metrics = MetricsEngine(project_state).calculate()
-        dag = DependencyGraphEngine(project_state).build()
-        cp_result = CriticalPathEngine(project_state, metrics, dag).analyze()
-        spillover = SpilloverAnalysisEngine(project_state, metrics, cp_result).analyze()
+        dag = DependencyGraphEngine(project_state).build_dag()
+        cp_result = CriticalPathEngine(project_state, dag).analyze()
+        spillover = SpilloverAnalysisEngine(project_state, metrics.average_item_effort).analyze()
         forecast = ForecastEngine(project_state, metrics, cp_result, spillover).calculate()
-        monte_carlo = MonteCarloEngine(project_state, forecast, metrics).run()
-        impact_scores = ImpactScoringEngine(project_state, metrics, cp_result, dag).calculate()
+        monte_carlo = MonteCarloEngine(project_state, metrics, cp_result, spillover, simulation_count=200, seed=42).calculate()
+        impact_scores = ImpactScoringEngine(project_state, dag).score()
         risk_result = RiskEngine(
             project_state, metrics, cp_result, dag, spillover, forecast, monte_carlo, impact_scores
         ).analyze()
@@ -274,9 +788,9 @@ class TestSignalDetectorConsumption:
         """Test that BlockerDetector correctly identifies active blockers."""
         project_state = self._create_sample_project_state()
         metrics = MetricsEngine(project_state).calculate()
-        dag = DependencyGraphEngine(project_state).build()
-        cp_result = CriticalPathEngine(project_state, metrics, dag).analyze()
-        impact_scores = ImpactScoringEngine(project_state, metrics, cp_result, dag).calculate()
+        dag = DependencyGraphEngine(project_state).build_dag()
+        cp_result = CriticalPathEngine(project_state, dag).analyze()
+        impact_scores = ImpactScoringEngine(project_state, dag).score()
         
         detector = BlockerDetector(project_state, cp_result, dag, impact_scores)
         signals = detector.detect()
@@ -358,6 +872,12 @@ class TestRecommendationEngineConsistency:
         project_info = ProjectInfo(
             project_id="test-project",
             project_name="Test Project",
+            sponsor="Test Sponsor",
+            business_unit="Engineering",
+            project_manager="Test PM",
+            methodology="Agile Scrum",
+            customer="Test Customer",
+            status="Active",
             start_date=datetime.now() - timedelta(days=30),
             target_end_date=datetime.now() + timedelta(days=30),
             sprint_duration_days=14,
@@ -372,6 +892,8 @@ class TestRecommendationEngineConsistency:
                 start_date=datetime.now() - timedelta(days=14),
                 end_date=datetime.now(),
                 planned_velocity_hrs=80.0,
+                working_days=10,
+                sprint_goal="Foundation",
             ),
             Sprint(
                 sprint_id="sp2",
@@ -381,6 +903,8 @@ class TestRecommendationEngineConsistency:
                 start_date=datetime.now(),
                 end_date=datetime.now() + timedelta(days=14),
                 planned_velocity_hrs=80.0,
+                working_days=10,
+                sprint_goal="Development",
             ),
         ]
         
@@ -392,7 +916,9 @@ class TestRecommendationEngineConsistency:
                 status=WorkItemStatus.IN_PROGRESS,
                 priority=Priority.HIGH,
                 estimated_effort_hrs=20.0,
+                current_estimate_hrs=20.0,
                 remaining_effort_hrs=10.0,
+                required_skill="Backend",
                 assigned_sprint="sp2",
                 assigned_resource="dev1",
             ),
@@ -402,14 +928,17 @@ class TestRecommendationEngineConsistency:
             Resource(
                 resource_id="dev1",
                 name="Developer 1",
+                role="Backend Engineer",
                 allocation_pct=1.0,
                 availability_pct=0.8,
                 daily_capacity_hrs=8.0,
                 primary_skill="Backend",
+                skill_level=SkillLevel.SENIOR,
             ),
         ]
         
         return ProjectState(
+            project_id="test-project",
             project_info=project_info,
             sprints=sprints,
             work_items=work_items,

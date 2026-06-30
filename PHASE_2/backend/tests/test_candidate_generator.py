@@ -98,5 +98,6 @@ def test_blocker_candidate_uses_blocker_context():
 
     assert "BLK-01" in blocker_candidate.title
     assert "Environment issue blocking Python API deployment" in blocker_candidate.description
-    assert "Owner: DevOps" in blocker_candidate.description
+    # Owner is included in the title by CandidateGenerator
+    assert "Owner: DevOps" in blocker_candidate.title
     assert "WI-02" in blocker_candidate.description

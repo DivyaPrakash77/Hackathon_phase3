@@ -52,86 +52,115 @@ class ImpactEstimator:
 
     def _estimate_resolve_blocker(self, candidate: RecommendationCandidate) -> ImpactEstimate:
         """
-        Estimate impact of resolving a blocker.
-        
-        Consumes:
-        - blocker_velocity_impact from ProjectMetrics (severity-weighted share)
-        - expected_delay_days from ForecastResult
-        - delay_breakdown from ForecastResult for attribution
+        Estimate impact of resolving THIS SPECIFIC blocker, not a pro-rata
+        share of all active blockers. Severity and overdue days come from
+        the specific blocker this candidate targets.
         """
-        blocker_velocity_impact = float(self.upstream.metrics.estimated_blocker_velocity_impact or 0.0)
-        
-        # Blocker's share of the overall delay based on velocity impact
-        # This is already weighted by severity in MetricsEngine
-        active_blocker_count = max(
-            len([b for b in self.project_state.blockers if not b.actual_resolution_date]), 1
-        )
-        
-        # Use forecast delay breakdown if available to get blocker-attributable delay
-        blocker_delay_days = 0.0
+        blocker_id = (candidate.affected_blocker_ids or [None])[0]
+        blocker = next((b for b in self.project_state.blockers if b.blocker_id == blocker_id), None)
+
+        total_blocker_loss_days = 0.0
         if hasattr(self.upstream.forecast, "delay_breakdown") and self.upstream.forecast.delay_breakdown:
-            blocker_delay_days = float(
-                self.upstream.forecast.delay_breakdown.remaining_days_blocker_loss or 0.0
-            )
-        else:
-            # Fallback: allocate blocker impact proportionally
-            blocker_delay_days = (
-                self.upstream.forecast.expected_delay_days * blocker_velocity_impact / active_blocker_count
-            )
-        
-        # Hours recovered: same fraction of remaining effort
-        blocked_hours = min(
-            self.upstream.forecast.remaining_effort_hours * (blocker_velocity_impact / active_blocker_count),
-            self.upstream.forecast.remaining_effort_hours,
+            total_blocker_loss_days = float(self.upstream.forecast.delay_breakdown.remaining_days_blocker_loss or 0.0)
+
+        active_blockers = [b for b in self.project_state.blockers if not b.actual_resolution_date]
+
+        severity_weight_map = {"Critical": 0.40, "High": 0.20, "Medium": 0.10, "Low": 0.05}
+        this_blocker_weight = severity_weight_map.get(
+            getattr(blocker, "severity", None).value if blocker and hasattr(getattr(blocker, "severity", None), "value") else "Medium",
+            0.10,
         )
-        
+        total_weight = sum(
+            severity_weight_map.get(b.severity.value if hasattr(b.severity, "value") else "Medium", 0.10)
+            for b in active_blockers
+        ) or 1.0
+        this_blocker_share = this_blocker_weight / total_weight
+
+        blocker_delay_days = total_blocker_loss_days * this_blocker_share
+
+        overdue_days = 0
+        if blocker and getattr(blocker, "target_resolution_date", None):
+            from datetime import datetime, timezone
+            target = blocker.target_resolution_date
+            if target.tzinfo is None:
+                target = target.replace(tzinfo=timezone.utc)
+            overdue_days = max(0, (datetime.now(timezone.utc) - target).days)
+            if overdue_days > 0:
+                blocker_delay_days *= 1.0 + min(0.3, overdue_days * 0.05)
+
+        impacted_count = len(getattr(blocker, "impacted_item_ids", []) or []) if blocker else 0
+        blocked_hours = sum(
+            next((wi.remaining_effort_hrs for wi in self.project_state.work_items if wi.item_id == iid), 0.0)
+            for iid in (getattr(blocker, "impacted_item_ids", []) or [])
+        ) if blocker else 0.0
+
+        severity_label = blocker.severity.value if blocker and hasattr(blocker.severity, "value") else "Medium"
+        notes = (
+            f"Resolving {blocker_id or 'this blocker'} ({severity_label} severity, blocking {impacted_count} item(s), "
+            f"{round(blocked_hours, 0)}h of work)"
+            + (f", {overdue_days} day(s) overdue" if overdue_days > 0 else "")
+            + f" recovers an estimated {round(blocker_delay_days, 1)} days of the {round(total_blocker_loss_days, 1)} "
+            f"total blocker-attributable delay."
+        )
+
         return self._build_estimate(
             candidate,
-            hours_recovered=blocked_hours,
+            hours_recovered=min(blocked_hours, self.upstream.forecast.remaining_effort_hours),
             delay_days=blocker_delay_days,
-            risk_reduction=min(0.15 + (blocker_velocity_impact / active_blocker_count), 0.40),
+            risk_reduction=min(0.15 + this_blocker_share * 0.4, 0.45),
             confidence=ConfidenceLevel.HIGH,
             evidence=[self._evidence(
                 "ForecastEngine",
                 "delay_breakdown.blocker_loss",
                 blocker_delay_days,
                 0.0,
-                f"Resolving blockers accounts for {round(blocker_delay_days, 1)} days of schedule delay",
+                f"This blocker accounts for {round(blocker_delay_days, 1)} of {round(total_blocker_loss_days, 1)} total blocker-attributable delay days",
             )],
-            notes=(
-                f"Resolving this blocker removes its share of the {round(blocker_velocity_impact * 100, 1)}% "
-                f"velocity impact from {active_blocker_count} active blocker(s), "
-                f"recovering an estimated {round(blocker_delay_days, 1)} days."
-            ),
+            notes=notes,
         )
 
     def _estimate_reassign_item(self, candidate: RecommendationCandidate) -> ImpactEstimate:
         """
-        Estimate impact of reassigning a work item.
-        
-        Consumes:
-        - average_item_effort from ProjectMetrics
-        - resource_metrics from ProjectMetrics for capacity relief
+        Use the actual remaining hours of the specific item(s) being
+        reassigned, and compute real before/after load for both the source
+        and receiving resource.
         """
-        hours_recovered = min(
-            self.upstream.metrics.average_item_effort,
-            self.upstream.forecast.remaining_effort_hours
+        item_hours = sum(
+            next((wi.remaining_effort_hrs for wi in self.project_state.work_items if wi.item_id == iid), 0.0)
+            for iid in candidate.affected_item_ids
         )
-        
+        hours_recovered = min(item_hours, self.upstream.forecast.remaining_effort_hours)
+
+        source_id = candidate.affected_resource_ids[0] if candidate.affected_resource_ids else None
+        receiver_id = candidate.affected_resource_ids[1] if len(candidate.affected_resource_ids) > 1 else None
+
+        source_dev = next((dm for dm in self.upstream.metrics.resource_metrics.developer_metrics if dm.resource_id == source_id), None) if source_id else None
+        receiver_dev = next((dm for dm in self.upstream.metrics.resource_metrics.developer_metrics if dm.resource_id == receiver_id), None) if receiver_id else None
+
+        avg_daily_velocity = max(1.0, self.upstream.metrics.actual_avg_velocity / 8.0)
+        delay_days = min(item_hours / avg_daily_velocity, self.upstream.forecast.expected_delay_days)
+
+        notes_parts = [f"Moving {round(item_hours, 0)}h of work"]
+        if source_dev:
+            notes_parts.append(f"reduces source resource's remaining load from {round(source_dev.remaining_effort_hours, 0)}h")
+        if receiver_dev:
+            notes_parts.append(f"to a receiving resource currently at {round(receiver_dev.remaining_effort_hours, 0)}h")
+        notes = ", ".join(notes_parts) + "."
+
         return self._build_estimate(
             candidate,
             hours_recovered=hours_recovered,
-            delay_days=0.0,
-            risk_reduction=0.05,
-            confidence=ConfidenceLevel.MEDIUM,
+            delay_days=delay_days,
+            risk_reduction=min(0.05 + (item_hours / max(1.0, self.upstream.forecast.remaining_effort_hours)) * 0.2, 0.25),
+            confidence=ConfidenceLevel.HIGH if (source_dev and receiver_dev) else ConfidenceLevel.MEDIUM,
             evidence=[self._evidence(
                 "MetricsEngine",
-                "average_item_effort",
-                self.upstream.metrics.average_item_effort,
+                "resource_sprint_loads",
+                item_hours,
                 0.0,
-                "Reassigning work can reduce resource contention"
+                "Reassigning this specific item's hours reduces source resource contention"
             )],
-            notes="Reassigning work can improve resource utilization without changing total scope",
+            notes=notes,
         )
 
     def _estimate_split_item(self, candidate: RecommendationCandidate) -> ImpactEstimate:
@@ -172,29 +201,31 @@ class ImpactEstimator:
         - remaining_effort_hours from ForecastResult
         - critical_path information from upstream
         """
-        # Advancing items helps most when on or near the critical path
         is_on_cp = any(
             item_id in self.upstream.cp_result.items_on_critical_path
             for item_id in candidate.affected_item_ids
         )
-        
-        # Impact depends on whether item is on critical path
-        if is_on_cp:
-            delay_reduction = min(
-                self.upstream.forecast.expected_delay_days * 0.35,  # Can recover more if on CP
-                3.0
-            )
-        else:
-            delay_reduction = min(
-                self.upstream.forecast.expected_delay_days * 0.15,
-                2.0
-            )
-        
-        hours_recovered = min(
-            self.upstream.forecast.remaining_effort_hours * 0.1,
-            self.upstream.forecast.remaining_effort_hours
+
+        spillover_days = 0.0
+        if hasattr(self.upstream.forecast, "delay_breakdown") and self.upstream.forecast.delay_breakdown:
+            spillover_days = float(self.upstream.forecast.delay_breakdown.remaining_days_spillover or 0.0)
+
+        item_hours = sum(
+            next((wi.remaining_effort_hrs for wi in self.project_state.work_items if wi.item_id == iid), 0.0)
+            for iid in candidate.affected_item_ids
         )
-        
+
+        if is_on_cp:
+            cap = min(spillover_days * 0.6, self.upstream.forecast.expected_delay_days * 0.5)
+        else:
+            cap = min(spillover_days * 0.3, self.upstream.forecast.expected_delay_days * 0.25)
+
+        remaining_effort = float(getattr(self.upstream.forecast, "remaining_effort_hours", 0.0) or 0.0)
+        item_fraction = item_hours / max(remaining_effort, 1.0)
+        delay_reduction = cap * item_fraction
+
+        hours_recovered = min(item_hours, self.upstream.forecast.remaining_effort_hours)
+
         return self._build_estimate(
             candidate,
             hours_recovered=hours_recovered,

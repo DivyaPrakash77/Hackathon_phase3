@@ -739,11 +739,23 @@ function ActionsPage({session}){
         </div>
 
         <div className="mt-6 grid gap-4">
-          {recs.map(rec => (
+          {recs.filter(rec => (rec.expected_delay_gain_days || 0) > 0 || rec.impact_level !== 'Low').map(rec => (
             <div key={rec.recommendation_id} className="rounded-3xl border border-slate-700 bg-slate-950/80 p-4">
               <div className="flex items-start justify-between gap-4">
                 <div className="flex-1">
-                  <div className="text-xs uppercase tracking-[0.2em] text-slate-400">{rec.impact_level}</div>
+                  <div className="flex items-center gap-2">
+                    <div className="text-xs uppercase tracking-[0.2em] text-slate-400">{rec.impact_level}</div>
+                    {rec.urgency && (
+                      <span className={`text-xs font-semibold px-2 py-0.5 rounded-full ${
+                        rec.urgency === 'TODAY' ? 'bg-rose-500/20 text-rose-300' :
+                        rec.urgency === 'THIS_SPRINT' ? 'bg-amber-500/20 text-amber-300' :
+                        'bg-sky-500/20 text-sky-300'
+                      }`}>{rec.urgency.replace('_', ' ')}</span>
+                    )}
+                  </div>
+                  {rec.blocker_overdue_days > 0 && (
+                    <div className="mt-1 text-xs font-semibold text-rose-300">⚠ {rec.blocker_overdue_days} day{rec.blocker_overdue_days !== 1 ? 's' : ''} past target resolution</div>
+                  )}
                   <h3 className="mt-1 text-lg font-semibold text-white">{rec.action}</h3>
                   <div className="mt-2 text-sm text-slate-300">{rec.impact_summary}</div>
                   <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4 text-sm text-slate-400">
@@ -752,6 +764,28 @@ function ActionsPage({session}){
                     <div>Priority: <span className="text-white font-semibold">{Math.round(rec.priority_score)}</span></div>
                     <div>Impact: <span className="text-white font-semibold">{rec.impact_confidence || '—'}</span></div>
                   </div>
+                  {rec.resource_load_impact && Object.keys(rec.resource_load_impact).length > 0 && (
+                    <div className="mt-3 space-y-2">
+                      {Object.entries(rec.resource_load_impact).map(([name, loads]) => (
+                        <div key={name} className="flex items-center gap-3 text-xs">
+                          <span className="w-32 truncate text-slate-400">{name}</span>
+                          <div className="flex-1 h-2 rounded-full bg-slate-800 overflow-hidden">
+                            <div
+                              className={`h-full ${loads.after > 1.1 ? 'bg-rose-500' : loads.after > 0.9 ? 'bg-amber-500' : 'bg-emerald-500'}`}
+                              style={{width: `${Math.min(100, loads.after * 100)}%`}}
+                            />
+                          </div>
+                          <span className="text-slate-500">{Math.round(loads.before*100)}% → <span className="text-white font-semibold">{Math.round(loads.after*100)}%</span></span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {rec.dependency_consequence && (
+                    <details className="mt-3 text-xs text-slate-400">
+                      <summary className="cursor-pointer text-sky-300 hover:text-sky-200">Why this matters</summary>
+                      <p className="mt-1 pl-3 border-l border-slate-700">{rec.dependency_consequence}</p>
+                    </details>
+                  )}
                 </div>
 
                 <div className="flex flex-col items-end gap-2">
@@ -817,6 +851,35 @@ function ActionsPage({session}){
           {simulationResult.summary && (
             <p className="mt-4 text-sm text-slate-300">{simulationResult.summary}</p>
           )}
+        </section>
+      )}
+
+      {simulationResult && simulationResult.revised_sprint_plan && simulationResult.revised_sprint_plan.length > 0 && (
+        <section className="rounded-3xl border border-emerald-500 bg-emerald-500/5 p-6">
+          <p className="text-sm uppercase tracking-[0.3em] text-amber-400">Revised plan</p>
+          <h3 className="mt-2 text-xl font-semibold text-white">Sprint plan after applying selected actions</h3>
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-slate-400 border-b border-slate-700">
+                  <th className="pb-2 pr-4">Item</th>
+                  <th className="pb-2 pr-4">Hours</th>
+                  <th className="pb-2 pr-4">Original owner</th>
+                  <th className="pb-2">New owner</th>
+                </tr>
+              </thead>
+              <tbody>
+                {simulationResult.revised_sprint_plan.map(row => (
+                  <tr key={row.item_id} className={`border-b border-slate-800 ${row.owner_changed ? 'bg-emerald-500/5' : ''}`}>
+                    <td className="py-2 pr-4 text-white">{row.title || row.item_id}</td>
+                    <td className="py-2 pr-4 text-slate-400">{row.remaining_hours}h</td>
+                    <td className="py-2 pr-4 text-slate-500">{row.original_owner}</td>
+                    <td className={`py-2 font-semibold ${row.owner_changed ? 'text-emerald-300' : 'text-slate-300'}`}>{row.new_owner}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
     </div>

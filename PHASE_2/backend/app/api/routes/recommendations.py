@@ -9,6 +9,8 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from typing import Optional, Dict, List
 from app.storage import store
 from app.api.models import ApiResponse, ErrorCodes
+from app.engines.dependency_engine import DependencyDAG
+from app.engines.metrics_engine import ProjectMetrics
 from app.api.models_phase3 import (
     RecommendationResponse,
     RecommendationSimulationRequest,
@@ -20,8 +22,17 @@ from app.api.models_phase3 import (
 )
 from app.domain.models import ProjectState
 from app.engines.advisor_input_builder import AdvisorInputBuilder
+from app.engines.recommendation_engine.candidate_generator import CandidateGenerator
+from app.engines.recommendation_engine.impact_estimator import ImpactEstimator
 from app.engines.recommendation_engine.models import RecommendationAction, ScoringWeights
 from app.engines.recommendation_engine.recommendation_engine_v2 import RecommendationEngineV2
+from app.engines.recommendation_engine.signal_detectors import (
+    BlockerDetector,
+    CapacityDetector,
+    CriticalPathDetector,
+    ScheduleDetector,
+    SprintDetector,
+)
 
 router = APIRouter(prefix="/api", tags=["Phase3.4"])
 
@@ -108,10 +119,52 @@ def _estimate_implementation_effort(
         return "Low"
 
 
+def _compute_urgency(rec, project_state: Optional[ProjectState]) -> str:
+    if not project_state or not rec.affected_sprint_ids:
+        return "THIS_SPRINT"
+    current_sprint = next(
+        (s for s in project_state.sprints if getattr(s, "status", None) and str(s.status).upper() == "IN_PROGRESS"),
+        None,
+    )
+    current_sprint_id = current_sprint.sprint_id if current_sprint else None
+    if hasattr(RecommendationType, 'RESOLVE_BLOCKER') and rec.action_type == RecommendationType.RESOLVE_BLOCKER:
+        return "TODAY"
+    if current_sprint_id and current_sprint_id in rec.affected_sprint_ids:
+        return "THIS_SPRINT"
+    return "NEXT_SPRINT"
+
+
+def _build_action_summary(rec) -> str:
+    return rec.title
+
+
+def _build_resource_load_impact(
+    rec,
+    project_state: Optional[ProjectState],
+    metrics: Optional[ProjectMetrics],
+) -> Optional[Dict[str, Dict[str, float]]]:
+    if not rec.affected_resource_ids or not metrics:
+        return None
+    result = {}
+    for resource_id in rec.affected_resource_ids:
+        dev = next(
+            (dm for dm in metrics.resource_metrics.developer_metrics if dm.resource_id == resource_id),
+            None,
+        )
+        if dev:
+            result[dev.name] = {
+                "before": round(dev.remaining_effort_hours, 1),
+                "after": round(dev.remaining_effort_hours, 1),
+            }
+    return result or None
+
+
 def _recommendation_to_summary(
     rec,
     baseline_metrics: Optional[Dict[str, float]] = None,
     project_state: Optional[ProjectState] = None,
+    metrics: Optional[ProjectMetrics] = None,
+    dag: Optional[DependencyDAG] = None,
 ) -> RecommendationSummary:
     """
     Convert internal Recommendation to API RecommendationSummary.
@@ -152,6 +205,16 @@ def _recommendation_to_summary(
     )
     impact_level = _compute_impact_level(rec.estimated_delay_reduction_days)
     category = _resolve_category(project_state, rec.affected_blocker_ids) if project_state else None
+    urgency = _compute_urgency(rec, project_state)
+    action_summary = _build_action_summary(rec)
+    blocker_overdue_days = rec.metadata.get("simulation_params", {}).get("overdue_days") if getattr(rec, "metadata", None) else None
+    resource_load_impact = _build_resource_load_impact(rec, project_state, metrics)
+    dependency_consequence = None
+    if dag and rec.affected_item_ids:
+        downstream_ids = set()
+        for item_id in rec.affected_item_ids:
+            downstream_ids.update(dag.transitive_closure.get(item_id, set()))
+        dependency_consequence = ", ".join(sorted(downstream_ids)) if downstream_ids else None
     
     # HIGH: Forward impact_evidence to details
     impact_evidence = []
@@ -200,6 +263,11 @@ def _recommendation_to_summary(
         impact_summary=rec.description,
         category=category,  # HIGH FIX: Resolved
         recommended_actions=[rec.title],
+        action_summary=action_summary,
+        resource_load_impact=resource_load_impact,
+        dependency_consequence=dependency_consequence,
+        urgency=urgency,
+        blocker_overdue_days=blocker_overdue_days,
     )
 
 
@@ -269,6 +337,7 @@ async def get_recommendations(
             _fallback_text_by_recommendation(candidates),
         )
 
+        upstream_metrics = upstream.metrics
         response = RecommendationResponse(
             session_id=session_id,
             project_name=recommendation_engine.project_state.project_info.project_name,
@@ -277,6 +346,8 @@ async def get_recommendations(
                     rec,
                     baseline_metrics,
                     recommendation_engine.project_state,
+                    upstream_metrics,
+                    upstream.dag,
                 )
                 for rec in candidates
             ],
@@ -440,5 +511,73 @@ async def simulate_scenario(
                 success=False,
                 error_code=ErrorCodes.INTERNAL_ERROR,
                 message=f"Error simulating recommendation scenario: {str(e)}",
+            ).model_dump(mode='json'),
+        )
+
+
+@router.get("/recommendations/explain/{recommendation_id}")
+async def explain_recommendation(
+    recommendation_id: str,
+    session_id: str = Query(..., description="Session ID"),
+):
+    try:
+        session_id = session_id.strip()
+        recommendation_engine = _build_engine(session_id)
+        if not recommendation_engine._cached_recommendations:
+            recommendation_engine.generate(top_n=100)
+
+        recommendation = next(
+            (rec for rec in recommendation_engine._cached_recommendations if rec.recommendation_id == recommendation_id),
+            None,
+        )
+        if recommendation is None:
+            raise KeyError(f"Recommendation {recommendation_id} not found")
+
+        upstream = recommendation_engine._compute_upstream()
+        signals = []
+        signals.extend(BlockerDetector(recommendation_engine.project_state, upstream.cp_result, upstream.dag, upstream.impact_scores).detect())
+        signals.extend(CapacityDetector(recommendation_engine.project_state, upstream.metrics, upstream.cp_result, upstream.impact_scores).detect())
+        signals.extend(SprintDetector(recommendation_engine.project_state, upstream.metrics, upstream.spillover, upstream.forecast).detect())
+        signals.extend(CriticalPathDetector(recommendation_engine.project_state, upstream.cp_result, upstream.dag, upstream.impact_scores).detect())
+        signals.extend(ScheduleDetector(recommendation_engine.project_state, upstream.forecast, upstream.monte_carlo, upstream.risk_result, upstream.metrics).detect())
+
+        candidates = CandidateGenerator(recommendation_engine.project_state, upstream).generate(signals)
+        candidate = next((c for c in candidates if c.recommendation_id == recommendation_id), None)
+        if candidate is None:
+            raise KeyError(f"Recommendation candidate {recommendation_id} not found")
+
+        impact = ImpactEstimator(recommendation_engine.project_state, upstream).estimate(candidate)
+        trigger_signal = next((s for s in signals if s.signal_id == candidate.root_cause_signal_id), None)
+        trigger_signal_payload = None
+        if trigger_signal is not None:
+            trigger_signal_payload = {
+                "signal_id": trigger_signal.signal_id,
+                "category": trigger_signal.category.value,
+                "severity": trigger_signal.severity.value,
+                "affected_item_ids": trigger_signal.affected_item_ids,
+                "affected_resource_ids": trigger_signal.affected_resource_ids,
+                "affected_sprint_ids": trigger_signal.affected_sprint_ids,
+                "affected_blocker_ids": trigger_signal.affected_blocker_ids,
+                "context": trigger_signal.context,
+                "detected_at": trigger_signal.detected_at,
+            }
+
+        payload = {
+            "recommendation_id": recommendation_id,
+            "trigger_signal": trigger_signal_payload,
+            "simulation_params": candidate.simulation_params,
+            "calculation_notes": impact.calculation_notes,
+        }
+
+        return ApiResponse(success=True, data=payload, message="Recommendation explanation generated")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=ApiResponse(
+                success=False,
+                error_code=ErrorCodes.INTERNAL_ERROR,
+                message=f"Error explaining recommendation: {str(e)}",
             ).model_dump(mode='json'),
         )

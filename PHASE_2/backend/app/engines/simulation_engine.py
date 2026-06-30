@@ -142,12 +142,26 @@ class ActionApplicator:
         skill = "General"
         role = "Capacity Resource"
         capacity_gain_hours = 20.0
+        named_resource_id = None
+
         if isinstance(action, SimulationAction):
             skill = action.details.get("skill", skill)
             role = action.details.get("role", role)
             capacity_gain_hours = float(action.details.get("capacity_gain_hours", capacity_gain_hours))
         else:
             capacity_gain_hours = float(getattr(action, "estimated_hours_recovered", capacity_gain_hours) or capacity_gain_hours)
+            metadata = getattr(action, "metadata", {}) or {}
+            sim_params = metadata.get("simulation_params", {}) or {}
+            named_resource_id = sim_params.get("receiving_resource_id")
+
+        if named_resource_id:
+            existing = next((r for r in state.team if r.resource_id == named_resource_id), None)
+            if existing:
+                existing.allocation_pct = min(1.0, existing.allocation_pct + 0.2)
+                for sprint in state.sprints:
+                    if sprint.status in {SprintStatus.NOT_STARTED, SprintStatus.IN_PROGRESS}:
+                        sprint.planned_velocity_hrs += capacity_gain_hours
+                return
 
         resource_id = f"SIM-R-{len(state.team) + 1}"
         state.team.append(
@@ -218,9 +232,14 @@ class ActionApplicator:
                 new_resource.allocation_pct = min(1.0, new_resource.allocation_pct + 0.1)
             return
 
-        resource_id = (action.affected_resource_ids or [None])[0]
-        if resource_id:
-            item.assigned_resource = resource_id
+        metadata = getattr(action, "metadata", {}) or {}
+        sim_params = metadata.get("simulation_params", {}) or {}
+        receiving_resource_id = sim_params.get("receiving_resource_id")
+        if not receiving_resource_id:
+            receiving_resource_id = (action.affected_resource_ids or [None, None])[-1]
+
+        if receiving_resource_id:
+            item.assigned_resource = receiving_resource_id
 
     def _apply_move_blocker_items(self, state: ProjectState, action: Union[SimulationAction, Recommendation]) -> None:
         advanceable_items = []
@@ -255,6 +274,11 @@ class ActionApplicator:
             item.current_estimate_hrs = max(1.0, item.current_estimate_hrs - reduction)
             item.remaining_effort_hrs = max(0.0, item.remaining_effort_hrs - reduction)
 
+
+# Preserve the active ActionApplicator implementation for SimulationEngine.
+# This prevents the module-level alias at the bottom of the file from changing
+# which applicator class the active SimulationEngine uses.
+_ActiveActionApplicator = ActionApplicator
 
 class EngineRunner:
     """Runs the full deterministic engine pipeline for a ProjectState."""
@@ -380,6 +404,7 @@ class ScenarioResult(BaseModel):
     metrics_comparison: MetricsComparison
     recommendation_effectiveness: RecommendationEffectiveness
     summary: ScenarioSummary
+    revised_sprint_plan: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class SimulationEngine:
@@ -408,7 +433,7 @@ class SimulationEngine:
         self.risk_result = risk_result
         self.simulation_count = simulation_count
         self.seed = seed
-        self.applicator = ActionApplicator()
+        self.applicator = _ActiveActionApplicator()
         self._scenario_cache: List[ScenarioResult] = []
 
     def simulate(self, recommendation: Recommendation) -> ScenarioResult:
@@ -418,15 +443,15 @@ class SimulationEngine:
     def simulate_scenario(self, recommendations: Sequence[Union[Recommendation, str]]) -> ScenarioResult:
         """Clone the project state, apply one or more recommendations, and rerun the engine pipeline."""
         normalized_recommendations = [self._normalize_recommendation(rec) for rec in recommendations if rec is not None]
-        if not normalized_recommendations:
-            return self._build_scenario_result([], self._recalculate_clone(self.project_state.model_copy(deep=True)))
-
         clone = self.project_state.model_copy(deep=True)
+        if not normalized_recommendations:
+            return self._build_scenario_result([], self._recalculate_clone(clone), clone)
+
         for recommendation in normalized_recommendations:
             self.applicator.apply(clone, recommendation)
 
         simulated = self._recalculate_clone(clone)
-        scenario = self._build_scenario_result(normalized_recommendations, simulated)
+        scenario = self._build_scenario_result(normalized_recommendations, simulated, clone)
         self._scenario_cache.append(scenario)
         return scenario
 
@@ -434,6 +459,30 @@ class SimulationEngine:
         """Return the supplied scenarios in a deterministic order for downstream analysis."""
         candidates = list(scenarios or self._scenario_cache)
         return sorted(candidates, key=lambda item: item.metadata.scenario_id)
+
+    def build_revised_sprint_plan(self, clone: ProjectState, sprint_id: str) -> List[Dict[str, Any]]:
+        """After simulation, return a simple table of items and ownership changes for a given sprint."""
+        plan: List[Dict[str, Any]] = []
+        original_owner_map = {wi.item_id: wi.assigned_resource for wi in self.project_state.work_items}
+        resource_name_map = {r.resource_id: r.name for r in clone.team}
+
+        for wi in clone.work_items:
+            if wi.assigned_sprint != sprint_id:
+                continue
+            original_owner_id = original_owner_map.get(wi.item_id)
+            current_owner_id = wi.assigned_resource
+            plan.append(
+                {
+                    "item_id": wi.item_id,
+                    "title": wi.title,
+                    "remaining_hours": round(wi.remaining_effort_hrs, 1),
+                    "original_owner": resource_name_map.get(original_owner_id, original_owner_id) if original_owner_id else "Unassigned",
+                    "new_owner": resource_name_map.get(current_owner_id, current_owner_id) if current_owner_id else "Unassigned",
+                    "owner_changed": original_owner_id != current_owner_id,
+                }
+            )
+
+        return plan
 
     def simulate_recommendation_actions(self, actions: List[SimulationAction]) -> SimulationResult:
         """Legacy helper kept for compatibility with the existing API surface."""
@@ -527,7 +576,7 @@ class SimulationEngine:
             "risk_result": risk_result,
         }
 
-    def _build_scenario_result(self, recommendations: Sequence[Recommendation], simulated: Dict[str, Any]) -> ScenarioResult:
+    def _build_scenario_result(self, recommendations: Sequence[Recommendation], simulated: Dict[str, Any], clone: ProjectState) -> ScenarioResult:
         simulated_forecast: ForecastResult = simulated["forecast"]
         simulated_mc: MonteCarloResult = simulated["monte_carlo"]
         simulated_cp: CriticalPathResult = simulated["cp_result"]
@@ -578,6 +627,9 @@ class SimulationEngine:
         if recommendation is not None and recommendation.affected_blocker_ids and simulated_blockers >= baseline_blockers:
             warnings.append("The simulated blocker impact did not improve blocker exposure.")
 
+        current_sprint_id = recommendations[0].affected_sprint_ids[0] if recommendations and recommendations[0].affected_sprint_ids else ""
+        revised_plan = self.build_revised_sprint_plan(clone, current_sprint_id) if current_sprint_id else []
+
         return ScenarioResult(
             metadata=ScenarioMetadata(
                 scenario_id=uuid4().hex,
@@ -619,6 +671,7 @@ class SimulationEngine:
                 ),
                 warnings=warnings,
             ),
+            revised_sprint_plan=revised_plan,
         )
 
     def _build_legacy_result(self, actions: List[SimulationAction], simulated: Dict[str, Any]) -> SimulationResult:

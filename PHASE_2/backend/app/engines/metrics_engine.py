@@ -309,6 +309,11 @@ class ProjectMetrics(BaseModel):
     historical_metrics: HistoricalMetrics
     velocity_metrics: VelocityMetrics
     resource_metrics: ResourceMetrics
+    resource_sprint_loads: Dict[str, Dict[str, float]] = Field(default_factory=dict)
+    # e.g. {"Meena Balasubramanian": {"Sprint 6": 1.21, "Sprint 7": 0.78}}
+    carryover_history: List[Dict[str, Any]] = Field(default_factory=list)
+    # e.g. [{"item_id": "WI-047", "orig_sprint": "Sprint 5", "current_sprint": "Sprint 6"}]
+    scope_inflation_by_reason: Dict[str, float] = Field(default_factory=dict)
     blocker_metrics: BlockerMetrics
     dependency_metrics: DependencyMetrics
     planning_metrics: PlanningMetrics
@@ -352,7 +357,7 @@ class MetricsEngine:
         # Velocity metrics
         planned_velocity = sum(s.planned_velocity_hrs for s in sprints if s.planned_velocity_hrs > 0)
         actual_velocities = [a.actual_effort_hrs for a in actuals if a.actual_effort_hrs > 0]
-        actual_avg_velocity = sum(actual_velocities) / len(actual_velocities) if actual_velocities else 0.0
+        actual_avg_velocity = self._trimmed_mean_velocity(actual_velocities)
         velocity_variance = self._calculate_variance(actual_velocities)
         velocity_std_dev = velocity_variance ** 0.5 if velocity_variance >= 0 else 0.0
 
@@ -388,6 +393,9 @@ class MetricsEngine:
         historical_metrics = self._build_historical_metrics(actuals, actual_avg_velocity)
         velocity_metrics = self._build_velocity_metrics(actuals)
         resource_metrics = self._build_resource_metrics(team, work_items)
+        resource_sprint_loads = self._build_resource_sprint_loads(team, sprints, work_items)
+        carryover_history = self._build_carryover_history(work_items)
+        scope_inflation_by_reason = self._build_scope_inflation_by_reason(work_items)
         blocker_metrics = self._build_blocker_metrics(blockers)
         dependency_metrics = self._build_dependency_metrics(dependencies, work_items)
         planning_metrics = self._build_planning_metrics(actuals, work_items)
@@ -433,6 +441,9 @@ class MetricsEngine:
             historical_metrics=historical_metrics,
             velocity_metrics=velocity_metrics,
             resource_metrics=resource_metrics,
+            resource_sprint_loads=resource_sprint_loads,
+            carryover_history=carryover_history,
+            scope_inflation_by_reason=scope_inflation_by_reason,
             blocker_metrics=blocker_metrics,
             dependency_metrics=dependency_metrics,
             planning_metrics=planning_metrics,
@@ -678,6 +689,54 @@ class MetricsEngine:
             critical_resource_dependency_count=critical_resource_dependency_count,
             developer_metrics=developer_metrics,
         )
+
+    def _build_resource_sprint_loads(self, team: List[Any], sprints: List[Any], work_items: List[Any]) -> Dict[str, Dict[str, float]]:
+        """Per-resource, per-sprint load ratio. A resource can look fine
+        project-wide while being critically overloaded in one specific sprint."""
+        result: Dict[str, Dict[str, float]] = {}
+        sprint_days = self.project_state.project_info.sprint_duration_days or 10
+        for resource in team:
+            per_sprint: Dict[str, float] = {}
+            for sprint in sprints:
+                assigned_hrs = sum(
+                    wi.remaining_effort_hrs
+                    for wi in work_items
+                    if wi.assigned_resource == resource.resource_id
+                    and wi.assigned_sprint == sprint.sprint_id
+                )
+                capacity = (
+                    (resource.daily_capacity_hrs or 0.0)
+                    * sprint_days
+                    * (resource.availability_pct or 1.0)
+                    * (resource.allocation_pct or 1.0)
+                )
+                per_sprint[sprint.sprint_id] = assigned_hrs / max(capacity, 1.0)
+            result[resource.name] = per_sprint
+        return result
+
+    def _build_carryover_history(self, work_items: List[Any]) -> List[Dict[str, Any]]:
+        """Track work items that have moved between sprints (carryover/slippage)."""
+        history = []
+        for wi in work_items:
+            orig = getattr(wi, "original_sprint", None) or getattr(wi, "assigned_sprint", None)
+            current = getattr(wi, "assigned_sprint", None)
+            if orig and current and orig != current:
+                history.append({
+                    "item_id": wi.item_id,
+                    "orig_sprint": orig,
+                    "current_sprint": current,
+                })
+        return history
+
+    def _build_scope_inflation_by_reason(self, work_items: List[Any]) -> Dict[str, float]:
+        """Aggregate scope growth (current_estimate - original estimate) by scope change reason."""
+        by_reason: Dict[str, float] = {}
+        for wi in work_items:
+            if getattr(wi, "is_scope_changed", False):
+                reason = getattr(wi, "scope_change_reason", None) or "Unspecified"
+                growth = (wi.current_estimate_hrs or 0.0) - (wi.estimated_effort_hrs or 0.0)
+                by_reason[reason] = by_reason.get(reason, 0.0) + max(0.0, growth)
+        return by_reason
 
     def _build_blocker_metrics(self, blockers: List[Any]) -> BlockerMetrics:
         """Build deterministic blocker analytics from blocker records."""
@@ -946,6 +1005,15 @@ class MetricsEngine:
                         stack.append(child_id)
             clusters += 1
         return clusters
+
+    def _trimmed_mean_velocity(self, velocities: List[float]) -> float:
+        """Drop the highest and lowest sprint velocity before averaging,
+        to prevent a single anomalous sprint (crunch, cybersec push, etc.)
+        from inflating the forecast."""
+        if len(velocities) <= 2:
+            return sum(velocities) / len(velocities) if velocities else 0.0
+        trimmed = sorted(velocities)[1:-1]
+        return sum(trimmed) / len(trimmed) if trimmed else 0.0
 
     @staticmethod
     def _get_current_sprint_number(sprints) -> int:

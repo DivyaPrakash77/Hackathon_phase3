@@ -48,9 +48,12 @@ class BlockerDetector:
                 for item_id in impacted_ids
             )
             on_cp = any(item_id in self.cp_result.items_on_critical_path for item_id in impacted_ids)
+            days_overdue = self._days_overdue(blocker)
             severity = SignalSeverity.CRITICAL if on_cp else SignalSeverity.HIGH
             if not on_cp and len(cascade_ids) < 3:
                 severity = SignalSeverity.MEDIUM
+            if days_overdue > 0:
+                severity = SignalSeverity.CRITICAL
 
             context: Dict[str, Any] = {
                 "blocker_id": blocker.blocker_id,
@@ -61,6 +64,7 @@ class BlockerDetector:
                 "blocked_hours": round(blocked_hours, 2),
                 "on_critical_path": on_cp,
                 "days_until_target_resolution": self._days_until_resolution(blocker),
+                "days_overdue": days_overdue,
                 "sprint_gate_pct": round(blocked_hours / max(1.0, self._sprint_capacity_hours()), 4),
                 "affected_sprint_numbers": self._affected_sprint_numbers(impacted_ids),
             }
@@ -101,6 +105,16 @@ class BlockerDetector:
         if not target or not raised:
             return 0
         return max(0, (target - raised).days)
+
+    def _days_overdue(self, blocker: Blocker) -> int:
+        """Days past target_resolution_date. 0 if not overdue or no target set."""
+        target = getattr(blocker, "target_resolution_date", None)
+        if not target:
+            return 0
+        today = datetime.now(timezone.utc)
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        return max(0, (today - target).days)
 
     def _sprint_capacity_hours(self) -> float:
         sprint = next((s for s in self.project_state.sprints if getattr(s, "status", None) == SprintStatus.IN_PROGRESS), None)
@@ -143,87 +157,93 @@ class CapacityDetector:
     def detect(self) -> List[OpportunitySignal]:
         signals: List[OpportunitySignal] = []
         for resource in self.project_state.team:
-            load_ratio = self._load_ratio(resource)
-            if 0.4 <= load_ratio <= 1.2:
-                continue
             if resource.resource_id is None:
                 continue
-            flag = "OVERLOADED" if load_ratio > 1.2 else "UNDERUTILIZED"
-            cp_items_owned = [
-                wi.item_id for wi in self.project_state.work_items if wi.assigned_resource == resource.resource_id and wi.item_id in self.cp_result.items_on_critical_path
-            ]
-            context: Dict[str, Any] = {
-                "resource_id": resource.resource_id,
-                "load_ratio": round(load_ratio, 4),
-                "assigned_remaining_hrs": round(self._assigned_remaining_hours(resource.resource_id), 2),
-                "effective_remaining_capacity_hrs": round(self._effective_remaining_capacity(resource), 2),
-                "flag": flag,
-                "cp_items_owned": cp_items_owned,
-                "is_single_owner_of_cp": len(cp_items_owned) > 0 and len(cp_items_owned) == 1,
-                "owns_blocked_cp_items": any(item_id in self._blocked_cp_items() for item_id in cp_items_owned),
-            }
-            evidence = [
-                SignalEvidence(
-                    source_engine="metrics_engine",
-                    metric_name="load_ratio",
-                    metric_value=load_ratio,
-                    threshold=1.2,
-                    explanation="Resource load ratio exceeds the planned threshold",
+            current_sprint_id = self._current_sprint_id()
+            sprint_ids_for_resource = self._resource_sprint_ids(resource.resource_id)
+            target_sprints = sprint_ids_for_resource or [current_sprint_id]
+
+            for sprint_id in target_sprints:
+                if not sprint_id:
+                    continue
+                load_ratio = self._load_ratio(resource, sprint_id=sprint_id)
+                if 0.4 <= load_ratio <= 1.2:
+                    continue
+                flag = "OVERLOADED" if load_ratio > 1.2 else "UNDERUTILIZED"
+                cp_items_owned = [
+                    wi.item_id for wi in self.project_state.work_items
+                    if wi.assigned_resource == resource.resource_id
+                    and wi.assigned_sprint == sprint_id
+                    and wi.item_id in self.cp_result.items_on_critical_path
+                ]
+                context: Dict[str, Any] = {
+                    "resource_id": resource.resource_id,
+                    "sprint_id": sprint_id,
+                    "load_ratio": round(load_ratio, 4),
+                    "assigned_remaining_hrs": round(self._assigned_remaining_hours(resource.resource_id), 2),
+                    "effective_remaining_capacity_hrs": round(self._effective_remaining_capacity(resource), 2),
+                    "flag": flag,
+                    "cp_items_owned": cp_items_owned,
+                    "is_single_owner_of_cp": len(cp_items_owned) == 1,
+                    "owns_blocked_cp_items": any(item_id in self._blocked_cp_items() for item_id in cp_items_owned),
+                    "is_current_sprint": sprint_id == current_sprint_id,
+                }
+                evidence = [
+                    SignalEvidence(
+                        source_engine="metrics_engine",
+                        metric_name="resource_sprint_loads",
+                        metric_value=load_ratio,
+                        threshold=1.2,
+                        explanation=f"Resource load ratio in {sprint_id} exceeds the planned threshold",
+                    )
+                ]
+                severity = SignalSeverity.HIGH if context["owns_blocked_cp_items"] else SignalSeverity.MEDIUM
+                if flag == "OVERLOADED" and sprint_id == current_sprint_id:
+                    severity = SignalSeverity.CRITICAL if load_ratio > 1.15 else SignalSeverity.HIGH
+                if flag == "UNDERUTILIZED":
+                    severity = SignalSeverity.LOW
+                signal = OpportunitySignal(
+                    signal_id=signal_id(SignalCategory.CAPACITY, [resource.resource_id, sprint_id]),
+                    category=SignalCategory.CAPACITY,
+                    severity=severity,
+                    affected_item_ids=[wi.item_id for wi in self.project_state.work_items if wi.assigned_resource == resource.resource_id and wi.assigned_sprint == sprint_id],
+                    affected_resource_ids=[resource.resource_id],
+                    affected_sprint_ids=[sprint_id],
+                    affected_blocker_ids=[],
+                    evidence=evidence,
+                    context=context,
+                    detected_at=datetime.now(timezone.utc).isoformat(),
                 )
-            ]
-            severity = SignalSeverity.HIGH if context["owns_blocked_cp_items"] else SignalSeverity.MEDIUM
-            if flag == "UNDERUTILIZED":
-                severity = SignalSeverity.LOW
-            signal = OpportunitySignal(
-                signal_id=signal_id(SignalCategory.CAPACITY, [resource.resource_id]),
-                category=SignalCategory.CAPACITY,
-                severity=severity,
-                affected_item_ids=[wi.item_id for wi in self.project_state.work_items if wi.assigned_resource == resource.resource_id],
-                affected_resource_ids=[resource.resource_id],
-                affected_sprint_ids=self._resource_sprint_ids(resource.resource_id),
-                affected_blocker_ids=[],
-                evidence=evidence,
-                context=context,
-                detected_at=datetime.now(timezone.utc).isoformat(),
-            )
-            signals.append(signal)
+                signals.append(signal)
         return signals
 
-    def _load_ratio(self, resource: Any) -> float:
+    def _load_ratio(self, resource: Any, sprint_id: Optional[str] = None) -> float:
         """
-        Compute load ratio from developer metrics in ProjectMetrics.
-        Load ratio = assigned_remaining_hrs / effective_remaining_capacity
-        
-        Consumes directly from upstream metrics engine to avoid duplication.
+        Per-sprint load ratio when sprint_id is given, otherwise falls back
+        to the project-wide ratio for backward compatibility.
         """
-        # Find this developer in the metrics
-        dev_metric = next(
-            (dm for dm in self.metrics.resource_metrics.developer_metrics 
-             if dm.resource_id == resource.resource_id),
-            None
-        )
-        
+        if sprint_id is not None:
+            per_sprint = getattr(self.metrics, "resource_sprint_loads", {}) or {}
+            per_resource = per_sprint.get(getattr(resource, "name", ""), {})
+            if sprint_id in per_resource:
+                return per_resource[sprint_id]
+
+        resource_metrics = getattr(self.metrics, "resource_metrics", None)
+        dev_metric = None
+        if resource_metrics and getattr(resource_metrics, "developer_metrics", None) is not None:
+            dev_metric = next(
+                (dm for dm in resource_metrics.developer_metrics if getattr(dm, "resource_id", None) == resource.resource_id),
+                None
+            )
         if dev_metric is None:
-            # Fallback if developer not found in metrics (shouldn't happen)
             return 0.0
-        
-        # Use the developer's remaining effort from metrics
         assigned_hours = dev_metric.remaining_effort_hours
-        
-        # Capacity: use forecast_input_metrics for remaining capacity calculation
-        # This accounts for remaining sprints and resource availability/allocation
-        remaining_sprints = float(
-            self.metrics.forecast_input_metrics.remaining_sprints or 1
-        )
-        capacity_per_sprint = float(
-            resource.daily_capacity_hrs or 0.0 
-        ) * (self.project_state.project_info.sprint_duration_days or 10)
-        
-        # Apply resource availability and allocation
+        forecast_input = getattr(self.metrics, "forecast_input_metrics", None)
+        remaining_sprints = float(getattr(forecast_input, "remaining_sprints", 1) or 1)
+        capacity_per_sprint = float(getattr(resource, "daily_capacity_hrs", 0.0) or 0.0) * (self.project_state.project_info.sprint_duration_days or 10)
         availability = float(getattr(resource, "availability_pct", 1.0) or 1.0)
         allocation = float(getattr(resource, "allocation_pct", 1.0) or 1.0)
         effective_capacity = capacity_per_sprint * remaining_sprints * availability * allocation
-        
         return assigned_hours / max(effective_capacity, 1.0)
 
     def _assigned_remaining_hours(self, resource_id: str) -> float:
@@ -274,6 +294,13 @@ class CapacityDetector:
                 sprint_ids.append(wi.assigned_sprint)
         return sorted(set(sprint_ids))
 
+    def _current_sprint_id(self) -> Optional[str]:
+        sprint = next((s for s in self.project_state.sprints if getattr(s, "status", None) == SprintStatus.IN_PROGRESS), None)
+        if sprint:
+            return sprint.sprint_id
+        not_started = next((s for s in self.project_state.sprints if getattr(s, "status", None) == SprintStatus.NOT_STARTED), None)
+        return not_started.sprint_id if not_started else None
+
 
 class SprintDetector:
     def __init__(
@@ -307,10 +334,22 @@ class SprintDetector:
             capacity_hours = sprint_metric.planned_effort_hours
             
             # Detect under/overloaded sprints
+            historical_completion_rates = [
+                sm.completion_pct for sm in self.metrics.sprint_metrics
+                if sm.sprint_number < sprint_metric.sprint_number and sm.completion_pct > 0
+            ]
+            historical_avg_completion = (
+                sum(historical_completion_rates) / len(historical_completion_rates)
+                if historical_completion_rates else 0.7
+            )
+            planned_vs_capacity_ratio = (
+                sprint_metric.planned_effort_hours / max(sprint_metric.actual_effort_hours, sprint_metric.planned_effort_hours, 1.0)
+            )
+
             flag = None
-            if utilization_ratio < 0.5 and sprint_metric.sprint_number != self.metrics.current_sprint_number:
+            if sprint_metric.sprint_number != self.metrics.current_sprint_number and utilization_ratio < (historical_avg_completion * 0.6):
                 flag = "UNDERLOADED"
-            elif utilization_ratio > 1.1:
+            elif planned_vs_capacity_ratio > 1.1 or utilization_ratio > 1.1:
                 flag = "OVERLOADED"
             else:
                 continue
@@ -650,6 +689,39 @@ class ScheduleDetector:
                         explanation="Scope growth is impacting the schedule",
                     )],
                     context=context,
+                    detected_at=datetime.now(timezone.utc).isoformat(),
+                )
+            )
+
+        # Signal 3: Scope inflation concentrated in historically risky categories
+        high_risk_reasons = {"Customer Request", "Technical Debt"}
+        inflation_by_reason = getattr(self.metrics, "scope_inflation_by_reason", {}) or {}
+        risky_inflation_hours = sum(
+            hours for reason, hours in inflation_by_reason.items()
+            if reason in high_risk_reasons
+        )
+        if risky_inflation_hours > 10.0:
+            signals.append(
+                OpportunitySignal(
+                    signal_id=signal_id(SignalCategory.SCHEDULE, ["scope_inflation_risk"]),
+                    category=SignalCategory.SCHEDULE,
+                    severity=SignalSeverity.MEDIUM,
+                    affected_item_ids=affected_items[:2],
+                    affected_resource_ids=[],
+                    affected_sprint_ids=[],
+                    affected_blocker_ids=[],
+                    evidence=[SignalEvidence(
+                        source_engine="metrics_engine",
+                        metric_name="scope_inflation_by_reason",
+                        metric_value=risky_inflation_hours,
+                        threshold=10.0,
+                        explanation="Scope growth concentrated in historically volatile categories",
+                    )],
+                    context={
+                        "flag": "SCOPE_INFLATION_RISK",
+                        "risky_inflation_hours": round(risky_inflation_hours, 2),
+                        "inflation_by_reason": inflation_by_reason,
+                    },
                     detected_at=datetime.now(timezone.utc).isoformat(),
                 )
             )
